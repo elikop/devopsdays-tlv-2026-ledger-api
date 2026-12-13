@@ -1,0 +1,160 @@
+name: PR
+
+on:
+  pull_request:
+    branches: [dev, staging, main]
+
+env:
+  JF_URL: ${{ vars.JF_URL }}
+  PROJECT_KEY: ${{ vars.PROJECT_KEY }}
+  EVIDENCE_KEY_ALIAS: ${{ vars.EVIDENCE_KEY_ALIAS }}
+  IMAGE_NAME: ledger-api
+
+jobs:
+  # ── 1. Identity probe ────────────────────────────────────────────────────────
+  # Derives the repository tree hash and asks the platform whether that exact
+  # content has already been built. Never builds anything itself.
+  identity:
+    runs-on: ubuntu-24.04
+    outputs:
+      tree:         ${{ steps.probe.outputs.tree }}
+      built:        ${{ steps.probe.outputs.built }}
+      image-path:   ${{ steps.probe.outputs.image-path }}
+      build-number: ${{ steps.probe.outputs.build-number }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: "${{ github.event.pull_request.head.sha }}"
+
+      - uses: jfrog/setup-jfrog-cli@v5
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+
+      - name: Ask the platform
+        id: probe
+        run: bash scripts/ci/identity.sh
+
+      - name: Summary
+        run: |
+          {
+            echo "### Identity probe"
+            echo "| | |"; echo "|---|---|"
+            echo "| repository tree | \`${{ steps.probe.outputs.tree }}\` |"
+            echo "| already built   | **${{ steps.probe.outputs.built }}** |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── 2a. Build, test, publish ─────────────────────────────────────────────────
+  # Runs only when this exact tree has NOT been built before.
+  # Failing tests fail this job and block the PR.
+  build:
+    needs: [identity]
+    if: needs.identity.outputs.built != 'true'
+    runs-on: ubuntu-24.04
+    env:
+      TREE: ${{ needs.identity.outputs.tree }}
+      NPM_REGISTRY:      ${{ vars.JF_URL }}/artifactory/api/npm/${{ vars.PROJECT_KEY }}-npm/
+      NPM_REGISTRY_PATH: ${{ vars.JF_HOST }}/artifactory/api/npm/${{ vars.PROJECT_KEY }}-npm/
+      NPM_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+      JFROG_CLI_SIGNING_KEY: ${{ secrets.JFROG_CLI_SIGNING_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: "${{ github.event.pull_request.head.sha }}"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - uses: jfrog/setup-jfrog-cli@v5
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+
+      - name: Name the build
+        run: |
+          source scripts/lib/common.sh; lab_names
+          {
+            echo "IMAGE_TAG=${TREE:0:12}-${GITHUB_RUN_NUMBER}"
+            echo "JF_HOST=${JF_URL#https://}"
+            echo "DOCKER_DEV_LOCAL=${DOCKER_DEV_LOCAL}"
+            echo "JFROG_CLI_BUILD_NAME=${BUILD_NAME}"
+            echo "JFROG_CLI_BUILD_NUMBER=${GITHUB_RUN_NUMBER}"
+            echo "JFROG_CLI_BUILD_PROJECT=${PROJECT_KEY}"
+          } >> "$GITHUB_ENV"
+
+      - name: Test
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+
+      - name: Build image
+        env:
+          REGISTRY_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+          REGISTRY_USER:  ${{ vars.JF_USER }}
+        run: |
+          echo "$REGISTRY_TOKEN" | docker login "$JF_HOST" -u "$REGISTRY_USER" --password-stdin
+          docker build --provenance=false \
+            --build-arg "BASE_IMAGE=${JF_HOST}/${PROJECT_KEY}-docker/node:22-alpine" \
+            -t "${JF_HOST}/${DOCKER_DEV_LOCAL}/${IMAGE_NAME}:${IMAGE_TAG}" .
+
+      - name: Publish
+        run: |
+          IMAGE="${JF_HOST}/${DOCKER_DEV_LOCAL}/${IMAGE_NAME}:${IMAGE_TAG}"
+          bash scripts/ci/publish-image.sh "$IMAGE"
+          jf rt set-props "${DOCKER_DEV_LOCAL}/${IMAGE_NAME}/${IMAGE_TAG}/" "lab.source.tree=${TREE}"
+          jf rt build-publish
+
+      - name: Build identity
+        id: identity
+        run: bash scripts/ci/build-identity.sh reports/build-identity.json
+
+      - name: Attest build identity and unit tests
+        run: |
+          MANIFEST="${DOCKER_DEV_LOCAL}/${IMAGE_NAME}/${IMAGE_TAG}/manifest.json"
+          bash scripts/ci/junit-predicate.sh reports/junit.xml reports/unit-test.json
+          bash scripts/ci/attest.sh image "$MANIFEST" build-identity reports/build-identity.json
+          bash scripts/ci/attest.sh image "$MANIFEST" unit-test reports/unit-test.json
+
+      - name: Security scan
+        run: |
+          MANIFEST="${DOCKER_DEV_LOCAL}/${IMAGE_NAME}/${IMAGE_TAG}/manifest.json"
+          bash scripts/ci/security-scan.sh reports/security-scan.json
+          bash scripts/ci/attest.sh image "$MANIFEST" security-scan reports/security-scan.json
+
+      - name: Summary
+        run: |
+          VERSION="1.0.${GITHUB_RUN_NUMBER}"
+          {
+            echo "### Build published"
+            echo "| | |"; echo "|---|---|"
+            echo "| version          | \`${VERSION}\` |"
+            echo "| image tag        | \`${IMAGE_TAG}\` |"
+            echo "| build id         | \`${{ steps.identity.outputs.build-id }}\` |"
+            echo "| signature verified | **${{ steps.identity.outputs.signature-verified }}** |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── 2b. Already built — skip ─────────────────────────────────────────────────
+  # Runs only when the platform already has an artifact for this tree hash.
+  # Derives the original build number from the existing tag and shows the version.
+  skipped:
+    needs: [identity]
+    if: needs.identity.outputs.built == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Already built — show version
+        run: |
+          VERSION="1.0.${{ needs.identity.outputs.build-number }}"
+          {
+            echo "### Build skipped — artifact already on platform"
+            echo "| | |"; echo "|---|---|"
+            echo "| semver  | \`${VERSION}\` |"
+            echo "| artifact | \`${{ needs.identity.outputs.image-path }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Reusing version ${VERSION} (tree: ${{ needs.identity.outputs.tree }})"
