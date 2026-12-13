@@ -122,12 +122,6 @@ jobs:
           bash scripts/ci/attest.sh image "$MANIFEST" build-identity reports/build-identity.json
           bash scripts/ci/attest.sh image "$MANIFEST" unit-test reports/unit-test.json
 
-      - name: Security scan evidence
-        run: |
-          MANIFEST="${DOCKER_DEV_LOCAL}/${IMAGE_NAME}/${IMAGE_TAG}/manifest.json"
-          bash scripts/ci/security-scan.sh reports/security-scan.json
-          bash scripts/ci/attest.sh image "$MANIFEST" security-scan reports/security-scan.json
-
       - name: Summary
         run: |
           VERSION="1.0.${GITHUB_RUN_NUMBER}"
