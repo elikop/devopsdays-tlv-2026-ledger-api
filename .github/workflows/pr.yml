@@ -88,20 +88,24 @@ jobs:
             echo "JFROG_CLI_BUILD_PROJECT=${PROJECT_KEY}"
           } >> "$GITHUB_ENV"
 
-      - run: npm ci --no-audit --no-fund
+      - name: Test
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
 
-      - run: npm test
-
-      - name: Build and push the image
+      - name: Build image
         env:
           REGISTRY_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
           REGISTRY_USER:  ${{ vars.JF_USER }}
         run: |
           echo "$REGISTRY_TOKEN" | docker login "$JF_HOST" -u "$REGISTRY_USER" --password-stdin
-          IMAGE="${JF_HOST}/${DOCKER_DEV_LOCAL}/${IMAGE_NAME}:${IMAGE_TAG}"
           docker build --provenance=false \
             --build-arg "BASE_IMAGE=${JF_HOST}/${PROJECT_KEY}-docker/node:22-alpine" \
-            -t "$IMAGE" .
+            -t "${JF_HOST}/${DOCKER_DEV_LOCAL}/${IMAGE_NAME}:${IMAGE_TAG}" .
+
+      - name: Publish
+        run: |
+          IMAGE="${JF_HOST}/${DOCKER_DEV_LOCAL}/${IMAGE_NAME}:${IMAGE_TAG}"
           bash scripts/ci/publish-image.sh "$IMAGE"
           jf rt set-props "${DOCKER_DEV_LOCAL}/${IMAGE_NAME}/${IMAGE_TAG}/" "lab.source.tree=${TREE}"
           jf rt build-publish
